@@ -1,0 +1,54 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build frontend
+        working-directory: frontend
+        shell: bash
+        run: |
+          npm install
+          npm run build
+
+      - name: Download Piper TTS engine (Windows x64)
+        shell: bash
+        run: |
+          mkdir -p piper-bin
+          curl -L -o piper.zip https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip
+          unzip -q piper.zip -d piper-bin
+          ls piper-bin/piper
+
+      - name: Download JARVIS voice model
+        shell: bash
+        run: |
+          mkdir -p models/piper
+          curl -L -o models/piper/jarvis-medium.onnx https://huggingface.co/jgkawell/jarvis/resolve/main/en/en_GB/jarvis/medium/jarvis-medium.onnx
+          curl -L -o models/piper/jarvis-medium.onnx.json https://huggingface.co/jgkawell/jarvis/resolve/main/en/en_GB/jarvis/medium/jarvis-medium.onnx.json
+
+      - name: Compile Inno Setup installer
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.5
+        with:
+          path: installer/JarvisSetup.iss
+          options: /O+
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JarvisSetup-windows
+          path: installer/Output/*.exe
+          if-no-files-found: error
