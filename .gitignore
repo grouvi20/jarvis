@@ -1,0 +1,32 @@
+# dependencies
+node_modules/
+
+# build artifacts
+dist/
+dist-electron/
+release/
+out/
+*.tgz
+
+# logs / caches
+logs/
+*.log
+.cache/
+.eslintcache
+*.tsbuildinfo
+
+# env / secrets
+.env
+.env.*
+!.env.example
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# editor
+.idea/
+.vscode/
+
+# bun
+bun.lockb
