@@ -413,7 +413,7 @@ async def extract_memories(user_text: str, jarvis_response: str, anthropic_clien
 
     try:
         response = await anthropic_client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=os.getenv("OMNIROUTE_FAST_MODEL", os.getenv("OMNIROUTE_MODEL", "zo/zo:anthropic/claude-opus-4-7")),
             max_tokens=200,
             system=(
                 "Extract facts worth remembering from this conversation. "

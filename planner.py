@@ -13,9 +13,8 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Any
 
-import anthropic
 
 from templates import TEMPLATES, get_template
 
@@ -65,7 +64,7 @@ class PlanningDecision:
 
 async def detect_planning_mode(
     user_text: str,
-    client: Optional[anthropic.AsyncAnthropic] = None,
+    client: Optional[Any] = None,
     force_bypass: bool = False,
 ) -> PlanningDecision:
     """Classify a user request as simple (execute now) or complex (needs planning).
@@ -124,12 +123,12 @@ def _quick_classify(text: str) -> str:
 
 
 async def _classify_planning_mode_llm(
-    text: str, client: anthropic.AsyncAnthropic
+    text: str, client: Any
 ) -> PlanningDecision:
     """Use Haiku to classify request and identify missing info."""
     try:
         response = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=os.getenv("OMNIROUTE_FAST_MODEL", os.getenv("OMNIROUTE_MODEL", "zo/zo:anthropic/claude-opus-4-7")),
             max_tokens=400,
             system=(
                 "You analyze development requests to decide if they need planning.\n"
@@ -398,7 +397,7 @@ class TaskPlanner:
         self,
         user_request: str,
         projects: list[dict],
-        client: anthropic.AsyncAnthropic,
+        client: Any,
     ) -> dict:
         """Analyze request and determine what questions to ask.
 
@@ -673,11 +672,11 @@ class TaskPlanner:
 
     # -- Private helpers --
 
-    async def _classify_request(self, text: str, client: anthropic.AsyncAnthropic) -> dict:
+    async def _classify_request(self, text: str, client: Any) -> dict:
         """Use Haiku to classify request type and extract known info."""
         try:
             response = await client.messages.create(
-                model="claude-haiku-4-5-20251001",
+                model=os.getenv("OMNIROUTE_FAST_MODEL", os.getenv("OMNIROUTE_MODEL", "zo/zo:anthropic/claude-opus-4-7")),
                 max_tokens=300,
                 system=(
                     "Classify this development request. Respond with JSON only, no markdown.\n"

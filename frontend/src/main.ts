@@ -90,6 +90,10 @@ const voiceInput = createVoiceInput(
   },
   (msg: string) => {
     showError(msg);
+  },
+  () => {
+    statusEl.textContent = "online...";
+    orb.setState("listening");
   }
 );
 

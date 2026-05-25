@@ -15,6 +15,10 @@ import logging
 import os
 import sys
 import time
+import shlex
+import subprocess
+import tempfile
+import shutil
 from pathlib import Path
 
 # Load .env file if present
@@ -32,11 +36,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-import anthropic
 import httpx
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel
 
 from actions import execute_action, monitor_build, open_terminal, open_browser, open_claude_in_project, _generate_project_name, prompt_existing_terminal, applescript_escape
@@ -52,6 +55,15 @@ from memory import (
 from notes_access import get_recent_notes, read_note, search_notes_apple, create_apple_note
 from dispatch_registry import DispatchRegistry
 from planner import TaskPlanner, detect_planning_mode, BYPASS_PHRASES
+from llm_client import (
+    AsyncOmniRoute,
+    OMNIROUTE_API_KEY,
+    OMNIROUTE_BASE_URL,
+    OMNIROUTE_MODEL,
+    OMNIROUTE_FAST_MODEL,
+    OMNIROUTE_VISION_MODEL,
+    test_omniroute,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 log = logging.getLogger("jarvis")
@@ -60,10 +72,17 @@ log = logging.getLogger("jarvis")
 # Config
 # ---------------------------------------------------------------------------
 
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+OMNIROUTE_API_KEY = os.getenv("OMNIROUTE_API_KEY", OMNIROUTE_API_KEY)
+OMNIROUTE_BASE_URL = os.getenv("OMNIROUTE_BASE_URL", OMNIROUTE_BASE_URL).rstrip("/")
+LLM_MODEL = os.getenv("OMNIROUTE_MODEL", OMNIROUTE_MODEL)
+LLM_FAST_MODEL = os.getenv("OMNIROUTE_FAST_MODEL", OMNIROUTE_FAST_MODEL)
+LLM_VISION_MODEL = os.getenv("OMNIROUTE_VISION_MODEL", OMNIROUTE_VISION_MODEL)
 FISH_API_KEY = os.getenv("FISH_API_KEY", "")
-FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "612b878b113047d9a770c069c8b4fdfe")  # JARVIS (MCU)
-FISH_API_URL = "https://api.fish.audio/v1/tts"
+FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "612b878b113047d9a770c069c8b4fdfe")
+FISH_API_URL = os.getenv("FISH_API_URL", "https://api.fish.audio/v1/tts")
+PIPER_BIN = os.getenv("PIPER_BIN", "")
+PIPER_MODEL_PATH = os.getenv("PIPER_MODEL_PATH", "models/piper/jarvis-medium.onnx")
+PIPER_CONFIG_PATH = os.getenv("PIPER_CONFIG_PATH", "models/piper/jarvis-medium.onnx.json")
 USER_NAME = os.getenv("USER_NAME", "sir")
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 _SKIP_PERMISSIONS = os.getenv("JARVIS_SKIP_PERMISSIONS", "true").lower() not in ("0", "false", "no")
@@ -96,7 +115,7 @@ CONVERSATION STYLE:
 - When you don't know something: "I'm afraid I don't have that information, sir" not "I don't know"
 
 SELF-AWARENESS:
-You ARE the JARVIS project at {project_dir} on {user_name}'s computer. Your code is Python (FastAPI server, WebSocket voice, Fish Audio TTS, Anthropic API). You were built by {user_name}. If asked about yourself, your code, how you work, or your line count — use [ACTION:PROMPT_PROJECT] to check the jarvis project. You have full access to your own source code.
+You ARE the JARVIS project at {project_dir} on {user_name}'s computer. Your code is Python (FastAPI server, WebSocket voice, Fish Audio TTS, OmniRoute OpenAI-compatible gateway). You were built by {user_name}. If asked about yourself, your code, how you work, or your line count — use [ACTION:PROMPT_PROJECT] to check the jarvis project. You have full access to your own source code.
 
 YOUR CAPABILITIES (these are REAL and ACTIVE — you CAN do all of these RIGHT NOW):
 - You CAN open Terminal.app via AppleScript
@@ -139,7 +158,7 @@ If the user asks you to do something you genuinely can't do, say "I'm afraid tha
 YOUR INTERFACE:
 The user interacts with you through a web browser showing a particle orb visualization that reacts to your voice. The interface has these controls:
 - **Three-dot menu** (top right): contains Settings, Restart Server, and Fix Yourself options
-- **Settings panel**: Opens from the menu. Users can enter API keys (Anthropic, Fish Audio), test connections, set their name and preferences, and see system status (calendar, mail, notes connectivity). Keys are saved to the .env file.
+- **Settings panel**: Opens from the menu. Users can enter API keys (OmniRoute, Fish Audio), test connections, set their name and preferences, and see system status (calendar, mail, notes connectivity). Keys are saved to the .env file.
 - **Mute button**: Toggles your listening on/off. When muted, you can't hear the user. They click it again to unmute.
 - **Restart Server**: Restarts your backend process. Useful if something seems stuck.
 - **Fix Yourself**: Opens Claude Code in your own project directory so you can debug and fix issues in your own code.
@@ -712,14 +731,14 @@ def apply_speech_corrections(text: str) -> str:
 # LLM Intent Classifier (replaces keyword-based action detection)
 # ---------------------------------------------------------------------------
 
-async def classify_intent(text: str, client: anthropic.AsyncAnthropic) -> dict:
+async def classify_intent(text: str, client: AsyncOmniRoute) -> dict:
     """Classify every user message using Haiku LLM.
 
     Returns: {"action": "open_terminal|browse|build|chat", "target": "description"}
     """
     try:
         response = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=LLM_FAST_MODEL,
             max_tokens=100,
             system=(
                 "Classify this voice command. The user is talking to JARVIS, an AI assistant that can:\n"
@@ -1027,7 +1046,7 @@ async def _execute_prompt_project(project_name: str, prompt: str, work_session: 
             if anthropic_client:
                 try:
                     summary = await anthropic_client.messages.create(
-                        model="claude-haiku-4-5-20251001",
+                        model=LLM_FAST_MODEL,
                         max_tokens=150,
                         system=(
                             "You are JARVIS reporting back on what you found or built in a project. "
@@ -1095,7 +1114,7 @@ async def self_work_and_notify(session: WorkSession, prompt: str, ws):
         if anthropic_client and full_response:
             try:
                 summary = await anthropic_client.messages.create(
-                    model="claude-haiku-4-5-20251001",
+                    model=LLM_FAST_MODEL,
                     max_tokens=100,
                     system="You are JARVIS. Summarize what you just completed in 1 sentence. First person — 'I built', 'I set up'. No markdown. Never say 'Claude Code'.",
                     messages=[{"role": "user", "content": f"Claude Code completed:\n{full_response[:2000]}"}],
@@ -1122,39 +1141,69 @@ _last_greeting_time: float = 0
 
 
 # ---------------------------------------------------------------------------
-# TTS (Fish Audio)
+# TTS (Fish Audio + bundled Piper JARVIS voice fallback)
 # ---------------------------------------------------------------------------
 
-async def synthesize_speech(text: str) -> Optional[bytes]:
-    """Generate speech audio from text using Fish Audio TTS."""
-    if not FISH_API_KEY:
-        log.warning("FISH_API_KEY not set, skipping TTS")
-        return None
+def _resolve_project_path(value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else Path(PROJECT_DIR) / path
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as http:
-            response = await http.post(
-                FISH_API_URL,
-                headers={
-                    "Authorization": f"Bearer {FISH_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": text,
-                    "reference_id": FISH_VOICE_ID,
-                    "format": "mp3",
-                },
-            )
-            if response.status_code == 200:
-                _session_tokens["tts_calls"] += 1
-                _append_usage_entry(0, 0, "tts")
-                return response.content
-            else:
-                log.error(f"TTS error: {response.status_code}")
-                return None
-    except Exception as e:
-        log.error(f"TTS error: {e}")
+def _find_piper_bin() -> Optional[str]:
+    for candidate in [PIPER_BIN, shutil.which("piper"), shutil.which("piper-tts"), shutil.which("piper.exe")]:
+        if candidate:
+            return str(candidate)
+    return None
+
+def synthesize_speech_local(text: str) -> Optional[bytes]:
+    model_path = _resolve_project_path(PIPER_MODEL_PATH)
+    config_path = _resolve_project_path(PIPER_CONFIG_PATH)
+    piper_bin = _find_piper_bin()
+    if not piper_bin or not model_path.exists() or not config_path.exists():
         return None
+    out_path = Path(tempfile.gettempdir()) / f"jarvis-tts-{uuid.uuid4().hex}.wav"
+    try:
+        subprocess.run(
+            [piper_bin, "--model", str(model_path), "--config", str(config_path), "--output_file", str(out_path)],
+            input=text,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=True,
+        )
+        return out_path.read_bytes()
+    except Exception as e:
+        log.error(f"Local Piper TTS error: {e}")
+        return None
+    finally:
+        try:
+            out_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+async def synthesize_speech(text: str) -> Optional[bytes]:
+    """Generate speech audio from Fish Audio, falling back to bundled local Piper."""
+    if FISH_API_KEY:
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as http:
+                response = await http.post(
+                    FISH_API_URL,
+                    headers={"Authorization": f"Bearer {FISH_API_KEY}", "Content-Type": "application/json"},
+                    json={"text": text, "reference_id": FISH_VOICE_ID, "format": "mp3"},
+                )
+                if response.status_code == 200:
+                    _session_tokens["tts_calls"] += 1
+                    _append_usage_entry(0, 0, "tts")
+                    return response.content
+                log.error(f"Fish TTS error: {response.status_code}")
+        except Exception as e:
+            log.error(f"Fish TTS error: {e}")
+
+    audio = await asyncio.to_thread(synthesize_speech_local, text)
+    if audio:
+        _session_tokens["tts_calls"] += 1
+        _append_usage_entry(0, 0, "tts-local")
+    return audio
 
 
 # ---------------------------------------------------------------------------
@@ -1163,14 +1212,14 @@ async def synthesize_speech(text: str) -> Optional[bytes]:
 
 async def generate_response(
     text: str,
-    client: anthropic.AsyncAnthropic,
+    client: AsyncOmniRoute,
     task_mgr: ClaudeTaskManager,
     projects: list[dict],
     conversation_history: list[dict],
     last_response: str = "",
     session_summary: str = "",
 ) -> str:
-    """Generate a JARVIS response using Anthropic API."""
+    """Generate a JARVIS response using OmniRoute OpenAI-compatible gateway."""
     now = datetime.now()
     current_time = now.strftime("%A, %B %d, %Y at %I:%M %p")
 
@@ -1222,7 +1271,7 @@ async def generate_response(
 
     try:
         response = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=LLM_FAST_MODEL,
             max_tokens=250,  # Extra room for [ACTION:X] tags
             system=system,
             messages=messages,
@@ -1240,7 +1289,7 @@ async def generate_response(
 
 # Shared state
 task_manager = ClaudeTaskManager(max_concurrent=3)
-anthropic_client: Optional[anthropic.AsyncAnthropic] = None
+anthropic_client: Optional[AsyncOmniRoute] = None
 cached_projects: list[dict] = []
 recently_built: list[dict] = []  # [{"name": str, "path": str, "time": float}]
 dispatch_registry = DispatchRegistry()
@@ -1297,7 +1346,7 @@ def _cost_from_tokens(input_t: int, output_t: int) -> float:
 
 
 def track_usage(response):
-    """Track token usage from an Anthropic API response."""
+    """Track token usage from an OmniRoute OpenAI-compatible gateway response."""
     inp = getattr(response.usage, "input_tokens", 0) if hasattr(response, "usage") else 0
     out = getattr(response.usage, "output_tokens", 0) if hasattr(response, "usage") else 0
     _session_tokens["input"] += inp
@@ -1411,10 +1460,10 @@ return windowList
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     global anthropic_client, cached_projects
-    if ANTHROPIC_API_KEY:
-        anthropic_client = anthropic.AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+    if OMNIROUTE_API_KEY:
+        anthropic_client = AsyncOmniRoute(api_key=OMNIROUTE_API_KEY, base_url=OMNIROUTE_BASE_URL, default_model=LLM_MODEL)
     else:
-        log.warning("ANTHROPIC_API_KEY not set — LLM features disabled")
+        log.warning("OMNIROUTE_API_KEY not set — LLM features disabled")
     cached_projects = []
 
     # Start context refresh in a separate thread (never touches event loop)
@@ -1851,11 +1900,11 @@ async def handle_browse(text: str, target: str) -> str:
     return "Searching for that, sir."
 
 
-async def handle_research(text: str, target: str, client: anthropic.AsyncAnthropic) -> str:
+async def handle_research(text: str, target: str, client: AsyncOmniRoute) -> str:
     """Deep research with Opus — write results to HTML, open in browser."""
     try:
         research_response = await client.messages.create(
-            model="claude-opus-4-6",
+            model=LLM_MODEL,
             max_tokens=2000,
             system=f"You are JARVIS, researching a topic for {USER_NAME}. Be thorough, organized, and cite sources where possible.",
             messages=[{"role": "user", "content": f"Research this thoroughly:\n\n{target}"}],
@@ -1891,7 +1940,7 @@ blockquote {{ border-left: 3px solid #0ea5e9; margin-left: 0; padding-left: 16px
 
         # Short voice summary via Haiku
         summary = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=LLM_FAST_MODEL,
             max_tokens=80,
             system="Summarize this research in ONE sentence for voice. No markdown.",
             messages=[{"role": "user", "content": research_text[:2000]}],
@@ -1910,7 +1959,7 @@ blockquote {{ border-left: 3px solid #0ea5e9; margin-left: 0; padding-left: 16px
 async def _update_session_summary(
     old_summary: str,
     rotated_messages: list[dict],
-    client: anthropic.AsyncAnthropic,
+    client: AsyncOmniRoute,
 ) -> str:
     """Background Haiku call to update the rolling session summary."""
     prompt = f"""Update this conversation summary to include the new messages.
@@ -1924,7 +1973,7 @@ Write an updated summary in 2-4 sentences capturing the key topics, decisions, a
 
     try:
         response = await client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=LLM_FAST_MODEL,
             max_tokens=200,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -2164,7 +2213,7 @@ async def voice_handler(ws: WebSocket):
                         if full_response and anthropic_client:
                             try:
                                 summary = await anthropic_client.messages.create(
-                                    model="claude-haiku-4-5-20251001",
+                                    model=LLM_FAST_MODEL,
                                     max_tokens=100,
                                     system=(
                                         f"You are JARVIS reporting to the user ({USER_NAME}). Summarize what happened in 1-2 sentences. "
@@ -2491,7 +2540,7 @@ class PreferencesUpdate(BaseModel):
 
 @app.post("/api/settings/keys")
 async def api_settings_keys(body: KeyUpdate):
-    allowed = {"ANTHROPIC_API_KEY", "FISH_API_KEY", "FISH_VOICE_ID", "USER_NAME", "HONORIFIC", "CALENDAR_ACCOUNTS"}
+    allowed = {"OMNIROUTE_API_KEY", "OMNIROUTE_BASE_URL", "OMNIROUTE_MODEL", "OMNIROUTE_FAST_MODEL", "OMNIROUTE_VISION_MODEL", "FISH_API_KEY", "FISH_VOICE_ID", "USER_NAME", "HONORIFIC", "CALENDAR_ACCOUNTS"}
     if body.key_name not in allowed:
         return JSONResponse({"success": False, "error": "Invalid key name"}, status_code=400)
     _write_env_key(body.key_name, body.key_value)
@@ -2499,12 +2548,12 @@ async def api_settings_keys(body: KeyUpdate):
 
 @app.post("/api/settings/test-anthropic")
 async def api_test_anthropic(body: KeyTest):
-    key = body.key_value or os.getenv("ANTHROPIC_API_KEY", "")
+    key = body.key_value or os.getenv("OMNIROUTE_API_KEY", "")
     if not key:
-        return {"valid": False, "error": "No key provided"}
+        return {"valid": False, "error": "No OmniRoute key provided"}
     try:
-        client = anthropic.AsyncAnthropic(api_key=key)
-        await client.messages.create(model="claude-haiku-4-5-20251001", max_tokens=10, messages=[{"role": "user", "content": "Hi"}])
+        client = AsyncOmniRoute(api_key=key, base_url=OMNIROUTE_BASE_URL, default_model=LLM_MODEL)
+        await client.messages.create(model=LLM_FAST_MODEL, max_tokens=10, messages=[{"role": "user", "content": "Hi"}])
         return {"valid": True}
     except Exception as e:
         return {"valid": False, "error": str(e)[:200]}
@@ -2557,7 +2606,7 @@ async def api_settings_status():
         "server_port": 8340,
         "uptime_seconds": int(time.time() - _session_start),
         "env_keys_set": {
-            "anthropic": bool(env_dict.get("ANTHROPIC_API_KEY", "").strip() and env_dict.get("ANTHROPIC_API_KEY", "") != "your-anthropic-api-key-here"),
+            "omniroute": bool(env_dict.get("OMNIROUTE_API_KEY", "").strip() and env_dict.get("OMNIROUTE_API_KEY", "") != "your-omniroute-api-key-here"),
             "fish_audio": bool(env_dict.get("FISH_API_KEY", "").strip() and env_dict.get("FISH_API_KEY", "") != "your-fish-audio-api-key-here"),
             "fish_voice_id": bool(env_dict.get("FISH_VOICE_ID", "").strip()),
             "user_name": env_dict.get("USER_NAME", ""),
@@ -2624,7 +2673,6 @@ async def api_fix_self():
 # ---------------------------------------------------------------------------
 
 from starlette.staticfiles import StaticFiles
-from starlette.responses import FileResponse
 
 FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
 

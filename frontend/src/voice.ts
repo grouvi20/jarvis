@@ -16,9 +16,15 @@ export interface VoiceInput {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 declare const webkitSpeechRecognition: any;
 
+const metaEnv = (import.meta as unknown as { env?: Record<string, string> }).env || {};
+const WAKE_WORD = (metaEnv.VITE_JARVIS_WAKE_WORD || "jarvis").toLowerCase();
+const WAKE_ENABLED = (metaEnv.VITE_JARVIS_WAKE_WORD_ENABLED || "true") !== "false";
+let wakeArmed = !WAKE_ENABLED;
+
 export function createVoiceInput(
   onTranscript: (text: string) => void,
-  onError: (msg: string) => void
+  onError: (msg: string) => void,
+  onWake?: () => void
 ): VoiceInput {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const SR = (window as any).SpeechRecognition || (typeof webkitSpeechRecognition !== "undefined" ? webkitSpeechRecognition : null);
@@ -39,7 +45,19 @@ export function createVoiceInput(
     for (let i = event.resultIndex; i < event.results.length; i++) {
       if (event.results[i].isFinal) {
         const text = event.results[i][0].transcript.trim();
-        if (text) onTranscript(text);
+        if (!text) continue;
+        if (!wakeArmed) {
+          const lower = text.toLowerCase();
+          const wakeIndex = lower.indexOf(WAKE_WORD);
+          if (wakeIndex >= 0) {
+            wakeArmed = true;
+            onWake?.();
+            const command = text.slice(wakeIndex + WAKE_WORD.length).trim();
+            if (command) onTranscript(command);
+          }
+        } else {
+          onTranscript(text);
+        }
       }
     }
   };

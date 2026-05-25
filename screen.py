@@ -161,7 +161,7 @@ async def describe_screen(anthropic_client) -> str:
     if screenshot_b64 and anthropic_client:
         try:
             response = await anthropic_client.messages.create(
-                model="claude-haiku-4-5-20251001",
+                model=os.getenv("OMNIROUTE_VISION_MODEL", os.getenv("OMNIROUTE_MODEL", "zo/zo:anthropic/claude-opus-4-7")),
                 max_tokens=300,
                 system=(
                     "You are JARVIS analyzing a screenshot of the user's desktop. "
@@ -215,7 +215,7 @@ async def describe_screen(anthropic_client) -> str:
     if anthropic_client and context_parts:
         try:
             response = await anthropic_client.messages.create(
-                model="claude-haiku-4-5-20251001",
+                model=os.getenv("OMNIROUTE_VISION_MODEL", os.getenv("OMNIROUTE_MODEL", "zo/zo:anthropic/claude-opus-4-7")),
                 max_tokens=100,
                 system=(
                     "You are JARVIS. Given the user's open windows and apps, summarize "
